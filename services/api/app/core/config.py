@@ -12,7 +12,7 @@ env_path = ROOT_DIR / ".env"
 if env_path.exists():
     load_dotenv(env_path)
 
-DATA_DIR = ROOT_DIR / "data"
+DATA_DIR = Path(os.getenv("KARAOKE_DATA_DIR") or ROOT_DIR / "data")
 PROJECTS_DIR = DATA_DIR / "projects"
 
 UVR_REPO_PATH = Path(
@@ -30,7 +30,25 @@ UVR_BSROFORMER_YAML = Path(
         str(UVR_REPO_PATH / "models" / "MDX_Net_Models" / "model_data" / "mdx_c_configs" / "model_bs_roformer_ep_317_sdr_12.9755.yaml"),
     )
 )
+UVR_KARAOKE_CKPT = Path(
+    os.getenv(
+        "UVR_KARAOKE_CKPT",
+        str(UVR_REPO_PATH / "models" / "MDX_Net_Models" / "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"),
+    )
+)
+UVR_KARAOKE_YAML = Path(
+    os.getenv(
+        "UVR_KARAOKE_YAML",
+        str(UVR_REPO_PATH / "models" / "MDX_Net_Models" / "model_data" / "mdx_c_configs" / "config_mel_band_roformer_karaoke.yaml"),
+    )
+)
+# auto | bs_roformer | karaoke | hybrid. "auto" uses BS-RoFormer (falls back to karaoke).
+SEPARATION_MODEL = os.getenv("SEPARATION_MODEL", "auto").strip().lower()
 BSROFORMER_SPEED_PRESET = os.getenv("BSROFORMER_SPEED_PRESET", "balanced").strip().lower()
+
+# MIOpen's default exhaustive convolution search costs minutes the first time
+# each tensor shape is seen. The heuristic pick is as fast at steady state.
+os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
 WHISPER_CPP_BIN = os.getenv("WHISPER_CPP_BIN", "")
 WHISPER_CPP_MODEL = os.getenv("WHISPER_CPP_MODEL", "")

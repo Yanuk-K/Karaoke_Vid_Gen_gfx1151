@@ -21,7 +21,7 @@ const LANGUAGE_OPTIONS: { value: LanguageOption; label: string }[] = [
 export default function Upload() {
   const [file, setFile] = useState<File | null>(null)
   const [lyrics, setLyrics] = useState('')
-  const [transcriptionBackend, setTranscriptionBackend] = useState<TranscriptionBackend>('openai')
+  const [transcriptionBackend, setTranscriptionBackend] = useState<TranscriptionBackend>('qwen_asr')
   const [language, setLanguage] = useState<LanguageOption>('auto')
   const [error, setError] = useState('')
   const navigate = useNavigate()
@@ -117,7 +117,7 @@ export default function Upload() {
               <Brain size={20} />
               <div className="text-left">
                 <div className="text-sm font-medium">Qwen3-ASR</div>
-                <div className="text-xs text-gray-500">Local, multi-language, GPU recommended</div>
+                <div className="text-xs text-gray-500">Local GPU, fastest, best timing</div>
               </div>
             </button>
           </div>

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import logging
-import threading
-import time
 from pathlib import Path
 
 from app.services.project_store import ProjectStore
@@ -42,37 +40,7 @@ def run_extract_melody(
     if progress_cb:
         progress_cb(project_id, "extract_melody", 20, "Running pitch detection...")
 
-    # Run F0 extraction in a thread so we can report progress
-    f0_result = {"data": None, "error": None}
-    extraction_done = threading.Event()
-
-    def do_extraction():
-        try:
-            f0_result["data"] = extract_f0(str(vocals))
-        except Exception as e:
-            f0_result["error"] = str(e)
-        finally:
-            extraction_done.set()
-
-    thread = threading.Thread(target=do_extraction, daemon=True)
-    thread.start()
-
-    # Poll for progress
-    start_time = time.time()
-    while not extraction_done.is_set():
-        elapsed = time.time() - start_time
-        # F0 extraction is typically fast (10-60 seconds for a song)
-        progress = min(80, int(elapsed / 60 * 70))
-        if progress_cb:
-            progress_cb(project_id, "extract_melody", progress, f"Extracting F0... {elapsed:.0f}s")
-        time.sleep(2)
-
-    extraction_done.wait()
-
-    if f0_result["error"]:
-        raise RuntimeError(f"F0 extraction failed: {f0_result['error']}")
-
-    f0_data = f0_result["data"]
+    f0_data = extract_f0(str(vocals))
     logger.info("F0 extraction complete: %d frames", len(f0_data.get("values", [])))
 
     if progress_cb:
@@ -100,6 +68,7 @@ def run_extract_melody(
     if progress_cb:
         progress_cb(project_id, "extract_melody", 100, "Melody extraction complete")
 
+    project = store.get_project(project_id)
     project["artifacts"]["f0_json"] = str(f0_path)
     project["artifacts"]["midi"] = str(midi_path)
     store.update_project(project_id, project)

@@ -5,9 +5,14 @@ python-multipart>=0.0.20
 pydantic>=2.11.0
 python-dotenv>=1.0.0
 
-# Transcription
+# Transcription and alignment
 openai>=1.0.0
 qwen-asr>=0.0.6
+httpx
+
+# Japanese readings (furigana)
+fugashi
+unidic-lite
 
 # Audio processing
 numpy

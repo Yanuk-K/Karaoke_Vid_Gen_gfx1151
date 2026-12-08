@@ -23,6 +23,7 @@ class LineTiming(BaseModel):
     end: float = Field(ge=0)
     source: Literal["model", "user_edited"] = "model"
     locked: bool = False
+    confidence: float | None = None
     words: list[WordTiming] = []
 
 
@@ -42,5 +43,7 @@ class TimingPatchRequest(BaseModel):
     auto_mute_melody_gaps: bool = True
     melody_gain_db: float = -14.0
     enable_melody_visualizer: bool = False
+    wipe_color: str | None = None
+    auto_furigana: bool | None = None
     lines: list[LineTiming]
     melody_exclusion_ranges: list[MelodyExclusionRange] = []

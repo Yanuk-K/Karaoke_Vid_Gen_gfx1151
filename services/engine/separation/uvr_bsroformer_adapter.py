@@ -1,231 +1,225 @@
+"""Vocal / instrumental separation with UVR RoFormer checkpoints.
+
+Two model families are supported and picked with ``SEPARATION_MODEL``:
+
+* ``bs_roformer`` (default): BS-RoFormer vocal model. Removes every voice.
+  Lyric timing needs this stem, because it contains everything that is sung.
+* ``karaoke``: Mel-Band RoFormer karaoke checkpoint. Removes only the lead
+  vocal and leaves backing and group vocals in the instrumental, the way
+  commercial karaoke tracks are mixed. About 3x cheaper, but lines sung by a
+  group stay out of the vocal stem and therefore cannot be timed.
+* ``hybrid``: both. Timing, ASR and melody use the BS-RoFormer vocal stem;
+  the backing track is the mix minus the karaoke model's lead vocal.
+
+Inference runs through ``FastRoformer`` (fp16 on GPU), on chunks of the
+length the checkpoint was trained with, cross-faded over a preset overlap.
+"""
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
-import gc
+import threading
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import soundfile as sf
-import torch
-import torch.nn as nn
 
 from app.core import config
 
+logger = logging.getLogger(__name__)
 
-def _build_preset_attempts(selected: str) -> list[dict]:
-    presets = {
-        "fast": {"chunk_seconds": 2.0, "overlap": 2, "batch": 2, "cleanup_every": 6},
-        "balanced": {"chunk_seconds": 1.6, "overlap": 2, "batch": 1, "cleanup_every": 3},
-        "quality": {"chunk_seconds": 1.0, "overlap": 4, "batch": 1, "cleanup_every": 1},
-        "safe": {"chunk_seconds": 0.8, "overlap": 4, "batch": 1, "cleanup_every": 1},
+# fraction of each chunk that overlaps the next one
+_PRESET_OVERLAP = {"fast": 0.125, "balanced": 0.25, "quality": 0.5, "safe": 0.5}
+
+_model_lock = threading.Lock()
+_model_cache: dict[tuple[str, str], tuple[object, dict]] = {}
+
+
+def resolve_model() -> tuple[str, Path, Path] | None:
+    """(kind, checkpoint, yaml) of the separation model to use, or None."""
+    choice = getattr(config, "SEPARATION_MODEL", "auto")
+    candidates = {
+        "karaoke": (config.UVR_KARAOKE_CKPT, config.UVR_KARAOKE_YAML),
+        "bs_roformer": (config.UVR_BSROFORMER_CKPT, config.UVR_BSROFORMER_YAML),
     }
-    selected = selected if selected in presets else "balanced"
-    if selected == "fast":
-        return [presets["fast"], presets["balanced"], presets["safe"]]
-    if selected == "balanced":
-        return [presets["balanced"], presets["safe"]]
-    if selected == "quality":
-        return [presets["quality"], presets["safe"]]
-    return [presets["safe"]]
+    order = [choice] if choice in candidates else ["bs_roformer", "karaoke"]
+    for kind in order:
+        ckpt, yaml_path = candidates[kind]
+        if ckpt.exists() and yaml_path.exists():
+            return kind, ckpt, yaml_path
+    return None
+
+
+def _load_model(ckpt_path: Path, yaml_path: Path):
+    import torch
+    import yaml
+
+    key = (str(ckpt_path), str(yaml_path))
+    with _model_lock:
+        cached = _model_cache.get(key)
+        if cached is not None:
+            return cached
+
+        uvr_repo = config.UVR_REPO_PATH
+        for path in (uvr_repo, uvr_repo / "lib_v5"):
+            if str(path) not in sys.path:
+                sys.path.insert(0, str(path))
+
+        with open(yaml_path, "r") as f:
+            cfg = yaml.load(f, Loader=yaml.FullLoader)
+
+        if "num_bands" in cfg["model"]:
+            from lib_v5.mel_band_roformer import MelBandRoformer as model_cls
+        else:
+            from lib_v5.bs_roformer import BSRoformer as model_cls
+
+        model = model_cls(**cfg["model"])
+        state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        state = state.get("state_dict", state)
+        model.load_state_dict(state, strict=False)
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = model.to(device).eval()
+
+        from services.engine.separation.fast_roformer import FastRoformer
+
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        try:
+            runner = FastRoformer(model, dtype=dtype)
+        except ValueError as exc:
+            logger.warning("Fast path unavailable for this checkpoint (%s); using reference forward", exc)
+
+            def runner(x, _model=model, _device=device):  # type: ignore[misc]
+                with torch.inference_mode(), torch.autocast(_device, dtype=torch.float16, enabled=_device == "cuda"):
+                    return _model(x).float()
+
+        _model_cache[key] = (runner, cfg)
+        return runner, cfg
+
+
+def _run_model(ckpt_path: Path, yaml_path: Path, mix, progress, lo: float, hi: float):
+    """Chunked overlap-add inference. Returns the vocal stem as a (2, samples) tensor."""
+    import torch
+
+    runner, cfg = _load_model(ckpt_path, yaml_path)
+    device = mix.device
+    n_samples = mix.shape[1]
+
+    inference_cfg = cfg.get("inference", {})
+    hop = int(cfg["audio"]["hop_length"])
+    chunk = hop * (int(inference_cfg.get("dim_t", 801)) - 1)
+    preset = getattr(config, "BSROFORMER_SPEED_PRESET", "balanced")
+    overlap = int(chunk * _PRESET_OVERLAP.get(preset, 0.25))
+    step = chunk - overlap
+
+    target_instrument = cfg["training"].get("target_instrument")
+    instruments = [str(i).lower() for i in cfg["training"].get("instruments", [])]
+    vocals_idx = 0
+    if not target_instrument and "vocals" in instruments:
+        vocals_idx = instruments.index("vocals")
+
+    fade_in = torch.linspace(0.0, 1.0, overlap, device=device)
+    fade_out = torch.linspace(1.0, 0.0, overlap, device=device)
+    result = torch.zeros((2, n_samples), dtype=torch.float32, device=device)
+    weight = torch.zeros(n_samples, dtype=torch.float32, device=device)
+
+    starts = list(range(0, max(n_samples - overlap, 1), step))
+    for idx, start in enumerate(starts):
+        part = mix[:, start : start + chunk]
+        length = part.shape[-1]
+        if length < chunk:
+            pad_mode = "reflect" if length > chunk // 2 + 1 else "constant"
+            part = torch.nn.functional.pad(part, (0, chunk - length), mode=pad_mode)
+
+        out = runner(part.unsqueeze(0))[0].float()
+        if out.ndim == 3:  # (stems, channels, samples)
+            out = out[vocals_idx]
+        out = torch.nan_to_num(out)
+        valid = min(length, out.shape[-1])
+
+        window = torch.ones(valid, device=device)
+        if idx > 0:
+            n = min(overlap, valid)
+            window[:n] *= fade_in[:n]
+        if idx < len(starts) - 1 and valid == chunk:
+            window[-overlap:] *= fade_out
+
+        result[:, start : start + valid] += out[:, :valid] * window
+        weight[start : start + valid] += window
+        if progress:
+            progress(lo + (hi - lo) * (idx + 1) / len(starts), f"Separating chunk {idx + 1}/{len(starts)}")
+
+    return result / weight.clamp(min=1e-6)
 
 
 def separate_with_bsroformer(
     input_wav: Path,
     vocals_out: Path,
     instrumental_out: Path,
-) -> None:
-    """Run BS-RoFormer separation using the UVR model files.
-
-    Uses UVR's proven demix implementation pattern with batching and
-    proper overlap-add windowing to avoid ROCm memory fragmentation.
-    """
-    # Enable expandable segments for ROCm memory fragmentation fix
+    progress: Callable[[float, str], None] | None = None,
+) -> str:
+    """Separate ``input_wav``. Returns the model kind used ("passthrough" if none)."""
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-    ckpt_path = config.UVR_BSROFORMER_CKPT
-    yaml_path = config.UVR_BSROFORMER_YAML
-    uvr_repo = config.UVR_REPO_PATH
-
-    if not (ckpt_path.exists() and yaml_path.exists() and uvr_repo.exists()):
+    choice = getattr(config, "SEPARATION_MODEL", "auto")
+    resolved = resolve_model() if config.UVR_REPO_PATH.exists() else None
+    if resolved is None:
+        logger.warning("No separation model configured; copying the mix to both stems")
         _passthrough_separation(input_wav, vocals_out, instrumental_out)
-        return
-
-    uvr_lib_path = uvr_repo / "lib_v5"
-    if str(uvr_repo) not in sys.path:
-        sys.path.insert(0, str(uvr_repo))
-    if str(uvr_lib_path) not in sys.path:
-        sys.path.insert(0, str(uvr_lib_path))
+        return "passthrough"
+    kind, ckpt_path, yaml_path = resolved
+    hybrid = (
+        choice == "hybrid"
+        and config.UVR_KARAOKE_CKPT.exists()
+        and config.UVR_KARAOKE_YAML.exists()
+        and config.UVR_BSROFORMER_CKPT.exists()
+        and config.UVR_BSROFORMER_YAML.exists()
+    )
 
     try:
-        import yaml
-        from lib_v5.bs_roformer import BSRoformer
-    except ImportError:
-        print(f"ImportError: Could not import BSRoformer from lib_v5.bs_roformer")
+        import torch
+
+        if progress:
+            progress(2, "Loading separation model...")
+
+        audio, sr = sf.read(input_wav, dtype="float32", always_2d=True)
+        audio = audio.T  # (channels, samples)
+        if audio.shape[0] == 1:
+            audio = np.repeat(audio, 2, axis=0)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        mix = torch.from_numpy(np.ascontiguousarray(audio[:2])).to(device)
+
+        if hybrid:
+            kind = "hybrid"
+            vocals_t = _run_model(config.UVR_BSROFORMER_CKPT, config.UVR_BSROFORMER_YAML, mix, progress, 5, 70)
+            lead_t = _run_model(config.UVR_KARAOKE_CKPT, config.UVR_KARAOKE_YAML, mix, progress, 70, 95)
+            instrumental_t = mix - lead_t
+        else:
+            vocals_t = _run_model(ckpt_path, yaml_path, mix, progress, 5, 95)
+            instrumental_t = mix - vocals_t
+    except ImportError as exc:
+        logger.warning("Could not import the UVR model code (%s); copying the mix to both stems", exc)
         _passthrough_separation(input_wav, vocals_out, instrumental_out)
-        return
+        return "passthrough"
 
-    with open(yaml_path, "r") as f:
-        cfg = yaml.load(f, Loader=yaml.FullLoader)
+    vocals = vocals_t.clamp(-1.0, 1.0).T.cpu().numpy()
+    instrumental = instrumental_t.clamp(-1.0, 1.0).T.cpu().numpy()
+    del vocals_t, instrumental_t, mix
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
-    model_kwargs = cfg["model"]
-    model = BSRoformer(**model_kwargs)
-
-    state_dict = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    if "state_dict" in state_dict:
-        state_dict = state_dict["state_dict"]
-    model.load_state_dict(state_dict, strict=False)
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = model.to(device).eval()
-
-    # sf.read returns (samples, channels), but UVR code expects (channels, samples)
-    audio, sr = sf.read(input_wav, dtype="float32")
-    if audio.ndim == 1:
-        audio = np.stack([audio, audio], axis=0)
-    else:
-        audio = audio.T
-
-    # Convert entire mix to tensor on CPU first (UVR pattern)
-    mix = torch.tensor(audio, dtype=torch.float32)
-
-    # Inference parameters from YAML config
-    inference_cfg = cfg.get("inference", {})
-    dim_t = inference_cfg.get("dim_t", 801)
-    default_overlap = int(inference_cfg.get("num_overlap", 4))
-    default_batch = int(inference_cfg.get("batch_size", 1))
-
-    hop_length = cfg["audio"]["hop_length"]
-    yaml_chunk = hop_length * (dim_t - 1)
-
-    target_instrument = cfg["training"].get("target_instrument")
-    S = 1 if target_instrument else len(cfg["training"]["instruments"])
-
-    selected_preset = getattr(config, "BSROFORMER_SPEED_PRESET", "balanced")
-    attempts = _build_preset_attempts(selected_preset)
-
-    estimated_sources = None
-    last_error: Exception | None = None
-
-    for preset in attempts:
-        try:
-            chunk_size = min(yaml_chunk, int(preset["chunk_seconds"] * sr))
-            overlap = max(2, int(preset["overlap"]))
-            batch_size = max(1, max(int(preset["batch"]), default_batch if default_batch > 0 else 1))
-            cleanup_every = max(1, int(preset["cleanup_every"]))
-
-            if chunk_size <= 0:
-                chunk_size = min(yaml_chunk, int(1.0 * sr))
-            step = max(1, int(chunk_size / overlap))
-            fade_size = max(1, chunk_size // 10)
-
-            local_mix = mix
-            length_init = local_mix.shape[-1]
-            if length_init > 2 * (chunk_size - step) and (chunk_size - step > 0):
-                local_mix = nn.functional.pad(local_mix, (chunk_size - step, chunk_size - step), mode="reflect")
-
-            fadein = torch.linspace(0, 1, fade_size).to(device)
-            fadeout = torch.linspace(1, 0, fade_size).to(device)
-            window_start = torch.ones(chunk_size, device=device)
-            window_middle = torch.ones(chunk_size, device=device)
-            window_finish = torch.ones(chunk_size, device=device)
-            window_start[-fade_size:] *= fadeout
-            window_finish[:fade_size] *= fadein
-            window_middle[:fade_size] *= fadein
-            window_middle[-fade_size:] *= fadeout
-
-            batch_data = []
-            batch_locations = []
-            i = 0
-            flush_count = 0
-
-            with torch.inference_mode():
-                req_shape = (S,) + tuple(local_mix.shape)
-                result = torch.zeros(req_shape, dtype=torch.float32, device=device)
-                counter = torch.zeros(req_shape, dtype=torch.float32, device=device)
-
-                while i < local_mix.shape[1]:
-                    part = local_mix[:, i : i + chunk_size].to(device)
-                    length = part.shape[-1]
-
-                    if length < chunk_size:
-                        if length > chunk_size // 2 + 1:
-                            part = nn.functional.pad(part, (0, chunk_size - length), mode="reflect")
-                        else:
-                            part = nn.functional.pad(part, (0, chunk_size - length, 0, 0), mode="constant", value=0)
-
-                    batch_data.append(part)
-                    batch_locations.append((i, length))
-                    i += step
-
-                    if len(batch_data) >= batch_size or i >= local_mix.shape[1]:
-                        arr = torch.stack(batch_data, dim=0)
-                        x = model(arr)
-
-                        for j, (start, length) in enumerate(batch_locations):
-                            window = window_middle
-                            if start == 0:
-                                window = window_start
-                            elif i >= local_mix.shape[1]:
-                                window = window_finish
-
-                            max_result_len = result.shape[-1] - start
-                            max_model_len = x[j].shape[-1]
-                            max_window_len = window.shape[-1]
-                            valid_length = min(length, max_result_len, max_model_len, max_window_len)
-
-                            if valid_length <= 0:
-                                continue
-
-                            result[..., start : start + valid_length] += x[j][..., :valid_length] * window[
-                                ..., :valid_length
-                            ]
-                            counter[..., start : start + valid_length] += window[..., :valid_length]
-
-                        batch_data = []
-                        batch_locations = []
-                        flush_count += 1
-
-                        del arr, x
-                        if flush_count % cleanup_every == 0:
-                            gc.collect()
-                            if device == "cuda":
-                                torch.cuda.empty_cache()
-
-                estimated_sources = result / counter.clamp(min=1e-10)
-
-                if length_init > 2 * (chunk_size - step) and (chunk_size - step > 0):
-                    estimated_sources = estimated_sources[..., (chunk_size - step) : -(chunk_size - step)]
-
-            break
-        except torch.OutOfMemoryError as exc:
-            last_error = exc
-            gc.collect()
-            if device == "cuda":
-                torch.cuda.empty_cache()
-            continue
-
-    if estimated_sources is None:
-        if last_error is not None:
-            raise last_error
-        raise RuntimeError("BS-RoFormer separation failed with unknown error")
-
-    # Extract vocals/instrumental
-    if target_instrument:
-        vocals = estimated_sources[0].cpu().numpy()
-        vocals = vocals[:, :audio.shape[1]]
-        instrumental = audio[:, : vocals.shape[1]] - vocals
-    else:
-        instruments = cfg["training"]["instruments"]
-        vocals_idx = instruments.index("vocals") if "vocals" in instruments else 0
-        vocals = estimated_sources[vocals_idx].cpu().numpy()
-        mask = np.ones(len(instruments), dtype=bool)
-        mask[vocals_idx] = False
-        instrumental = estimated_sources[mask].sum(axis=0).cpu().numpy()
-
-    sf.write(vocals_out, vocals.T, sr)
-    sf.write(instrumental_out, instrumental.T, sr)
+    writers = [
+        threading.Thread(target=sf.write, args=(str(vocals_out), vocals, sr)),
+        threading.Thread(target=sf.write, args=(str(instrumental_out), instrumental, sr)),
+    ]
+    for w in writers:
+        w.start()
+    for w in writers:
+        w.join()
+    return kind
 
 
 def _passthrough_separation(
@@ -233,6 +227,6 @@ def _passthrough_separation(
     vocals_out: Path,
     instrumental_out: Path,
 ) -> None:
-    """Fallback: copy input as both stems so pipeline can continue."""
+    """Fallback: copy input as both stems so the pipeline can continue."""
     shutil.copy2(input_wav, vocals_out)
     shutil.copy2(input_wav, instrumental_out)

@@ -52,7 +52,7 @@ export default function ProjectDetail() {
   const [lyricsRefreshing, setLyricsRefreshing] = useState(false)
   const [lyricsText, setLyricsText] = useState('')
   const [rerunFromStage, setRerunFromStage] = useState<(typeof STAGE_ORDER)[number]>('acquire_lyrics')
-  const [rerunBackend, setRerunBackend] = useState<TranscriptionBackend>('whisper_cpp')
+  const [rerunBackend, setRerunBackend] = useState<TranscriptionBackend>('qwen_asr')
   const [rerunLanguage, setRerunLanguage] = useState<LanguageOption>('auto')
   const [rerunning, setRerunning] = useState(false)
   const queryClient = useQueryClient()

@@ -31,7 +31,7 @@ class PipelineService:
         logger.info("Pipeline rerun: %s, stages=%s, backend=%s", project_id, stages, transcription_backend)
         payload = self.store.get_project(project_id)
         payload["config"]["unlocked_only"] = unlocked_only
-        if transcription_backend in {"openai", "whisper_cpp", "qwen_asr"}:
+        if transcription_backend in {"openai", "whisper_cpp", "qwen_asr", "gufo"}:
             payload["transcription_backend"] = transcription_backend
         if language:
             payload["config"]["language"] = language
@@ -69,6 +69,9 @@ class PipelineService:
             project.setdefault("config", {})["title"] = timing_payload["title"]
         if "artist" in timing_payload:
             project.setdefault("config", {})["artist"] = timing_payload["artist"]
+        for key in ("wipe_color", "enable_melody_visualizer", "auto_furigana"):
+            if timing_payload.get(key) is not None:
+                project.setdefault("config", {})[key] = timing_payload[key]
         if "enable_word_timing" in timing_payload:
             project.setdefault("config", {})["enable_word_timing"] = timing_payload["enable_word_timing"]
             

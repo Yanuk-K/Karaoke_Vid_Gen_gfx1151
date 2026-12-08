@@ -26,7 +26,7 @@ def run_acquire_lyrics(
 
     # Get transcription backend preference
     transcription_backend = project.get("transcription_backend", "openai")
-    if transcription_backend not in ["openai", "whisper_cpp", "qwen_asr"]:
+    if transcription_backend not in ["openai", "whisper_cpp", "qwen_asr", "gufo"]:
         transcription_backend = "openai"
 
     vocals = Path(project["artifacts"].get("vocals", ""))
@@ -120,77 +120,122 @@ def run_acquire_lyrics(
             write_json(out_path, payload)
             raise RuntimeError(f"whisper.cpp transcription failed: {e}") from e
     else:
-        # Use Qwen3-ASR
         try:
-            if progress_cb:
-                progress_cb(project_id, "acquire_lyrics", 20, "Running Qwen3-ASR transcription...")
-
-            backend = QwenASRBackend(
-                model_path=QWEN_ASR_MODEL_PATH or None,
-                forced_aligner_path=QWEN_ASR_FORCED_ALIGNER_PATH or None,
+            payload = _transcribe_chunked(
+                project_id,
+                project,
+                vocals,
+                official_lyrics_lines,
+                transcription_backend,
+                progress_cb,
             )
-            
-            # 1. First, always transcribe to see what was actually sung
-            asr_payload = backend.transcribe(vocals, language=project.get("config", {}).get("language"))
-            
-            # 2. If official lyrics are provided, use OpenAI to refine the text 
-            # (merging official text with ASR-detected ad-libs/choruses)
-            if official_lyrics_lines:
-                try:
-                    from services.engine.asr.lyric_refiner import LyricRefiner
-                    refiner = LyricRefiner()
-                    official_text = "\n".join(official_lyrics_lines)
-                    asr_text = asr_payload.get("text", "")
-                    
-                    if progress_cb:
-                        progress_cb(project_id, "acquire_lyrics", 85, "Refining lyrics with OpenAI...")
-                    
-                    refined_text = refiner.refine(official_text, asr_text)
-                    
-                    if progress_cb:
-                        progress_cb(project_id, "acquire_lyrics", 90, "Aligning refined lyrics...")
-                        
-                    # 3. Finally, align the refined text for high-precision timestamps
-                    payload = backend.align(
-                        vocals,
-                        text=refined_text,
-                        language=project.get("config", {}).get("language")
-                    )
-                except Exception as e:
-                    logger.warning(f"Lyric refinement failed, falling back to ASR result: {e}")
-                    payload = asr_payload
-            else:
-                payload = asr_payload
-
             if official_lyrics_lines:
                 payload["official_lyrics_lines"] = official_lyrics_lines
-
-            if progress_cb:
-                progress_cb(project_id, "acquire_lyrics", 80, "Transcription complete...")
-
-            if not payload.get("segments") and not payload.get("text"):
+            if not payload.get("segments") and not official_lyrics_lines:
                 raise RuntimeError(
-                    "Qwen3-ASR returned empty transcription. "
-                    "Check model/configuration or provide lyrics manually."
+                    "ASR returned an empty transcription. Provide lyrics manually or check the vocal stem."
                 )
-
             write_json(out_path, payload)
-
         except Exception as e:
-            logger.error(f"Qwen3-ASR failed: {e}")
+            logger.error("%s transcription failed: %s", transcription_backend, e, exc_info=True)
             payload = {
                 "source": "transcription_failed",
-                "backend": "qwen_asr",
+                "backend": transcription_backend,
                 "error": str(e),
                 "segments": [],
             }
             if official_lyrics_lines:
                 payload["official_lyrics_lines"] = official_lyrics_lines
             write_json(out_path, payload)
-            raise RuntimeError(f"Qwen3-ASR transcription failed: {e}") from e
+            raise RuntimeError(f"{transcription_backend} transcription failed: {e}") from e
 
     if progress_cb:
         progress_cb(project_id, "acquire_lyrics", 100, "Lyrics acquired")
 
+    project = store.get_project(project_id)
     project["artifacts"]["raw_transcript"] = str(out_path)
     store.update_project(project_id, project)
+
+
+def _transcribe_chunked(
+    project_id: str,
+    project: dict,
+    vocals: Path,
+    official_lyrics_lines: list[str],
+    backend_name: str,
+    progress_cb,
+) -> dict:
+    """Qwen3-ASR on pause-delimited chunks, then forced alignment per chunk.
+
+    A song transcribed in one piece loses repeated choruses and drifts; short
+    chunks cut where the singer actually pauses do not. Each chunk's text is
+    force-aligned inside its own window, so every token gets a timestamp that
+    cannot stray outside the phrase it was heard in.
+    """
+    from services.engine.alignment.forced_aligner import ForcedAligner
+    from services.engine.alignment.lyric_aligner import detect_language, strip_markup, transcript_segments
+    from services.engine.alignment.vocal_activity import (
+        ASR_SAMPLE_RATE,
+        detect_regions,
+        group_into_chunks,
+        load_mono_16k,
+    )
+    from services.engine.asr.gufo_backend import GufoASRBackend, gufo_available
+
+    def progress(percent: float, message: str) -> None:
+        if progress_cb:
+            progress_cb(project_id, "acquire_lyrics", percent, message)
+
+    language = project.get("config", {}).get("language") or "auto"
+    audio = load_mono_16k(vocals)
+    regions = detect_regions(audio)
+    chunks = group_into_chunks(regions, audio)
+    logger.info("Vocal activity: %d phrases in %d ASR chunks", len(regions), len(chunks))
+
+    # No lyric prompt on purpose: given the lyric sheet as context, Qwen3-ASR
+    # recites it for every chunk instead of transcribing what it hears, which
+    # destroys the anchors the aligner depends on.
+    prompt = None
+
+    pieces = [audio[int(c.start * ASR_SAMPLE_RATE) : int(c.end * ASR_SAMPLE_RATE)] for c in chunks]
+    texts: list[str] = []
+    used = backend_name
+    if backend_name == "gufo" or (backend_name == "qwen_asr" and gufo_available()):
+        try:
+            with GufoASRBackend() as asr:
+                used = "gufo"
+                for i, piece in enumerate(pieces):
+                    texts.append(asr.transcribe(piece, language=language, prompt=prompt))
+                    progress(20 + 55 * (i + 1) / max(len(pieces), 1), f"Transcribing {i + 1}/{len(pieces)}")
+        except Exception as exc:
+            if backend_name == "gufo" and not QWEN_ASR_MODEL_PATH:
+                raise
+            logger.warning("Gufo ASR unavailable (%s); falling back to in-process Qwen3-ASR", exc)
+            texts = []
+    if len(texts) != len(pieces):
+        used = "qwen_asr"
+        progress(25, "Running Qwen3-ASR...")
+        texts = QwenASRBackend(model_path=QWEN_ASR_MODEL_PATH or None).transcribe_chunks(
+            pieces, language=language, prompt=prompt
+        )
+
+    full_text = " ".join(t for t in texts if t)
+    if language == "auto":
+        language = detect_language(full_text or " ".join(official_lyrics_lines))
+
+    progress(80, "Aligning transcript...")
+    aligner = ForcedAligner(QWEN_ASR_FORCED_ALIGNER_PATH or None)
+    chunk_payload = [
+        {"start": c.start, "end": c.end, "text": t} for c, t in zip(chunks, texts)
+    ]
+    segments = transcript_segments(audio, chunk_payload, language, aligner, regions)
+    logger.info("%s transcription: %d chunks -> %d segments (%s)", used, len(chunks), len(segments), language)
+
+    return {
+        "source": used,
+        "backend": used,
+        "language": language,
+        "text": full_text,
+        "segments": segments,
+        "chunks": chunk_payload,
+    }

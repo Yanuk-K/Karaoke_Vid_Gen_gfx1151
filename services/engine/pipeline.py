@@ -90,12 +90,7 @@ class PipelineRunner:
     def _stage_progress(self, project_id: str, stage: str, percent: float, message: str = "") -> None:
         """Update progress within a stage (0-100)."""
         try:
-            project = self.store.get_project(project_id)
-            stage_info = project["stages"].get(stage, {})
-            stage_info["progress"] = round(percent, 1)
-            stage_info["message"] = message or stage_info.get("message", "")
-            project["stages"][stage] = stage_info
-            self.store.update_project(project_id, project)
+            self.store.set_stage_progress(project_id, stage, percent, message)
         except Exception:
             pass  # Don't let progress updates crash the pipeline
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+
 import numpy as np
 import soundfile as sf
 import torch
@@ -9,75 +11,112 @@ import torchcrepe
 logger = logging.getLogger(__name__)
 
 
+CREPE_SR = 16000
+CREPE_WINDOW = 1024
+CREPE_HOP = 160  # 10 ms
+CREPE_BATCH = 1024
+
+
 def extract_f0(
     audio_path: str | Path,
     sample_rate: int = 44100,
     threshold: float = 0.22,
 ) -> dict:
-    """Extract F0 contour using torchcrepe.
+    """Extract the F0 contour of the vocal stem with CREPE (full model).
+
+    Compared with calling ``torchcrepe.predict`` directly this:
+      - only runs the network on frames where the stem has energy,
+      - runs in half precision with one fixed batch shape, so MIOpen never
+        has to tune a second convolution shape,
+      - decodes on the GPU instead of running librosa's Viterbi on the CPU.
 
     Returns dict with:
-      - sample_rate: F0 sample rate (100 Hz default)
+      - sample_rate: F0 frame rate (100 Hz)
       - values: list of {time, f0_hz, voiced}
     """
-    audio, sr = sf.read(audio_path, dtype="float32")
-    if audio.ndim > 1:
-        audio = audio.mean(axis=1)
-    logger.info("F0 extraction: loaded %.1fs audio, %d samples at %d Hz", len(audio) / sr, len(audio), sr)
+    from scipy.signal import resample_poly
 
-    # Normalize
-    peak = np.max(np.abs(audio))
+    audio, sr = sf.read(audio_path, dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1)
+    duration = len(audio) / sr
+    logger.info("F0 extraction: loaded %.1fs audio at %d Hz", duration, sr)
+
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
     if peak > 0:
         audio = audio / peak
+    if sr != CREPE_SR:
+        g = np.gcd(int(sr), CREPE_SR)
+        audio = resample_poly(audio, CREPE_SR // g, int(sr) // g).astype(np.float32)
 
-    # Convert to tensor, add batch dimension (torchcrepe expects shape (1, time))
-    audio_tensor = torch.tensor(audio, dtype=torch.float32).unsqueeze(0)
+    n_frames = 1 + len(audio) // CREPE_HOP
+    times = np.arange(n_frames) * (CREPE_HOP / CREPE_SR)
+    f0 = np.zeros(n_frames, dtype=np.float32)
+    if peak <= 0 or n_frames < 2:
+        return _f0_payload(times, f0)
 
-    # Extract F0 with torchcrepe using the predict function
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    # hop_length in samples: 10ms at 44100 Hz = 441 samples
-    hop_samples = max(1, int(0.01 * sr))
-    f0_hz, periodicity = torchcrepe.predict(
-        audio_tensor,
-        sr,
-        hop_length=hop_samples,
-        fmin=50.0,
-        fmax=1100.0,
-        model="full",
-        batch_size=512,
-        device=device,
-        return_periodicity=True,
-    )
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
 
-    f0_hz = f0_hz.squeeze(0)
-    periodicity = periodicity.squeeze(0)
+    wav = torch.from_numpy(np.ascontiguousarray(audio)).to(device)
+    wav = torch.nn.functional.pad(wav, (CREPE_WINDOW // 2, CREPE_WINDOW // 2))
+    frames = wav.unfold(0, CREPE_WINDOW, CREPE_HOP)[:n_frames]  # view, no copy
+    n_frames = frames.shape[0]
 
-    # Threshold unvoiced frames using periodicity confidence
-    voiced_mask = (periodicity >= threshold) & (f0_hz > 0)
-    f0_hz = torch.where(voiced_mask, f0_hz, torch.zeros_like(f0_hz))
+    # Energy gate: silence between phrases cannot carry pitch.
+    rms_db = 10.0 * torch.log10(frames.pow(2).mean(dim=1) + 1e-12)
+    gate = max(float(torch.quantile(rms_db[:: max(1, n_frames // 20000)], 0.99)) - 45.0, -60.0)
+    active = torch.nonzero(rms_db >= gate).squeeze(1)
+    logger.info("F0 extraction: %d/%d frames above the energy gate", active.numel(), n_frames)
 
-    # Build values list
-    hop_length = hop_samples
-    values = []
-    for i in range(len(f0_hz)):
-        time = i * hop_length / sr
-        f0_val = f0_hz[i].item()
-        voiced = f0_val > 0
+    if getattr(torchcrepe.infer, "model", None) is None or getattr(torchcrepe.infer, "capacity", None) != "full":
+        torchcrepe.load.model(device, "full")
+    model = torchcrepe.infer.model.to(device).to(dtype).eval()
 
-        values.append({
-            "time": round(time, 4),
-            "f0_hz": round(f0_val, 2) if voiced else 0.0,
-            "voiced": voiced,
-        })
+    probs = torch.zeros((n_frames, torchcrepe.PITCH_BINS), dtype=torch.float32, device=device)
+    with torch.inference_mode():
+        for start in range(0, active.numel(), CREPE_BATCH):
+            idx = active[start : start + CREPE_BATCH]
+            batch = frames[idx]
+            batch = batch - batch.mean(dim=1, keepdim=True)
+            batch = batch / batch.std(dim=1, keepdim=True).clamp(min=1e-10)
+            if batch.shape[0] < CREPE_BATCH:  # keep one batch shape
+                batch = torch.nn.functional.pad(batch, (0, 0, 0, CREPE_BATCH - batch.shape[0]))
+            out = model(batch.to(dtype)).float()
+            probs[idx] = out[: idx.numel()]
 
-    voiced_count = sum(1 for v in values if v["voiced"])
-    voiced_pct = voiced_count / len(values) * 100 if values else 0
-    logger.info("F0 extraction complete: %d frames, %.1f%% voiced", len(values), voiced_pct)
+        # torchcrepe expects (batch, bins, time)
+        f0_t, periodicity = torchcrepe.postprocess(
+            probs.T.unsqueeze(0),
+            fmin=50.0,
+            fmax=1100.0,
+            decoder=torchcrepe.decode.weighted_argmax,
+            return_periodicity=True,
+        )
+        f0_t = f0_t.squeeze(0)
+        periodicity = periodicity.squeeze(0)
+        gated = torch.zeros(n_frames, dtype=torch.bool, device=device)
+        gated[active] = True
+        voiced = gated & (periodicity >= threshold) & (f0_t > 0)
+        # 3-frame median removes single-frame octave flips without smearing note edges
+        padded = torch.nn.functional.pad(f0_t[None, None], (1, 1), mode="replicate")[0, 0]
+        f0_t = padded.unfold(0, 3, 1).median(dim=1).values
+        f0_t = torch.where(voiced, f0_t, torch.zeros_like(f0_t))
 
-    return {
-        "sample_rate": 100,
-        "values": values,
-    }
+    f0 = f0_t.cpu().numpy()
+    # restore the model to fp32 so other torchcrepe users in this process are unaffected
+    torchcrepe.infer.model.float()
+    return _f0_payload(times[:n_frames], f0)
+
+
+def _f0_payload(times: np.ndarray, f0: np.ndarray) -> dict:
+    voiced = f0 > 0
+    values = [
+        {"time": round(float(t), 4), "f0_hz": round(float(f), 2) if v else 0.0, "voiced": bool(v)}
+        for t, f, v in zip(times, f0, voiced)
+    ]
+    pct = float(voiced.mean() * 100) if len(voiced) else 0.0
+    logger.info("F0 extraction complete: %d frames, %.1f%% voiced", len(values), pct)
+    return {"sample_rate": 100, "values": values}
 
 
 def f0_to_notes(f0_data: dict, min_note_duration: float = 0.05) -> list[dict]:

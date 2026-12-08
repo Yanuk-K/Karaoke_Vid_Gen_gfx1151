@@ -75,14 +75,14 @@ def list_projects(store: ProjectStore = Depends(get_store)) -> list[ProjectRead]
 async def create_project(
     audio_file: UploadFile = File(...),
     lyrics_text: str | None = Form(None),
-    transcription_backend: str = Form("openai"),
+    transcription_backend: str = Form("qwen_asr"),
     language: str | None = Form(None),
     store: ProjectStore = Depends(get_store),
     pipeline: PipelineService = Depends(get_pipeline_service),
 ) -> ProjectCreateResponse:
     # Validate transcription backend
-    if transcription_backend not in ["openai", "whisper_cpp", "qwen_asr"]:
-        transcription_backend = "openai"
+    if transcription_backend not in ["openai", "whisper_cpp", "qwen_asr", "gufo"]:
+        transcription_backend = "qwen_asr"
 
     if transcription_backend == "whisper_cpp":
         whisper_errors = app_config.validate_whisper_cpp_config()
@@ -94,7 +94,7 @@ async def create_project(
                     "errors": whisper_errors,
                 },
             )
-    elif transcription_backend == "qwen_asr":
+    elif transcription_backend in ("qwen_asr", "gufo"):
         qwen_errors = app_config.validate_qwen_asr_config()
         if qwen_errors:
             raise HTTPException(

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,12 +30,13 @@ class ProjectStore:
     def __init__(self, projects_dir: Path = PROJECTS_DIR) -> None:
         self.projects_dir = projects_dir
         self.projects_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
 
     def create_project(
         self,
         audio_file: UploadFile,
         lyrics_text: str | None,
-        transcription_backend: str = "openai",
+        transcription_backend: str = "qwen_asr",
         language: str | None = None,
     ) -> dict:
         project_id = str(uuid.uuid4())
@@ -44,7 +47,7 @@ class ProjectStore:
         (project_dir / "melody").mkdir()
         (project_dir / "render").mkdir()
 
-        suffix = Path(audio_file.filename or "song.wav").suffix or ".wav"
+        suffix = Path(audio_file.filename or "song.wav").suffix.lower() or ".wav"
         input_path = project_dir / "input" / f"song{suffix}"
         with input_path.open("wb") as f:
             shutil.copyfileobj(audio_file.file, f)
@@ -108,6 +111,19 @@ class ProjectStore:
         status: str,
         message: str = "",
     ) -> dict:
+        with self._lock:
+            return self._set_stage(project_id, stage_name, status, message)
+
+    def set_stage_progress(self, project_id: str, stage_name: str, percent: float, message: str = "") -> None:
+        with self._lock:
+            project = self.get_project(project_id)
+            stage = project["stages"].setdefault(stage_name, {})
+            stage["progress"] = round(percent, 1)
+            if message:
+                stage["message"] = message
+            self.update_project(project_id, project)
+
+    def _set_stage(self, project_id: str, stage_name: str, status: str, message: str = "") -> dict:
         project = self.get_project(project_id)
         stage = project["stages"][stage_name]
         stage["status"] = status
@@ -142,6 +158,8 @@ class ProjectStore:
 
     def _write_project(self, project_id: str, payload: dict) -> None:
         project_path = self.projects_dir / project_id / "project.json"
-        project_path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        # write-then-rename: readers (the API polls this file while the
+        # pipeline thread updates it) never see a half-written file
+        tmp_path = project_path.with_name(f"project.json.{threading.get_ident()}.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, project_path)

@@ -57,14 +57,14 @@ export default function UploadZone({ file, onFileSelect, error }: UploadZoneProp
           <div className="flex flex-col items-center gap-3">
             <Upload size={48} className="text-gray-500" />
             <div className="text-gray-300 font-medium">
-              Drop audio file here or click to browse
+              Drop a song or music video here or click to browse
             </div>
-            <div className="text-gray-500 text-sm">MP3, WAV, FLAC supported</div>
+            <div className="text-gray-500 text-sm">MP3, WAV, FLAC, MP4, MKV, WebM supported</div>
             <label className="mt-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 rounded-lg cursor-pointer text-sm font-medium transition-colors">
               Browse Files
               <input
                 type="file"
-                accept="audio/*"
+                accept="audio/*,video/*"
                 className="hidden"
                 onChange={handleFileInput}
               />

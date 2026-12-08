@@ -480,11 +480,151 @@ def _has_user_edits(payload: dict) -> bool:
     return False
 
 
+def _aligned_lines(project: dict, project_dir: Path, transcript: dict, vocals: Path, lead_time: float) -> list[dict]:
+    """Forced-alignment path: per-token timestamps on the final lyric text."""
+    from app.core.config import QWEN_ASR_FORCED_ALIGNER_PATH
+    from services.engine.alignment.forced_aligner import ForcedAligner
+    from services.engine.alignment import lyric_aligner as la
+    from services.engine.alignment.vocal_activity import ASR_SAMPLE_RATE, detect_regions, load_mono_16k
+
+    aligner = ForcedAligner(QWEN_ASR_FORCED_ALIGNER_PATH or None)
+    audio = load_mono_16k(vocals)
+    duration = len(audio) / ASR_SAMPLE_RATE
+    regions = detect_regions(audio)
+
+    official = _load_official_lyrics_lines(project_dir, transcript)
+    segments = [s for s in transcript.get("segments", []) if str(s.get("text", "")).strip()]
+
+    language = project.get("config", {}).get("language") or transcript.get("language") or "auto"
+    if language not in {"ja", "ko", "en", "zh", "yue"}:
+        sample = " ".join(official) or " ".join(str(s.get("text", "")) for s in segments)
+        language = la.detect_language(sample)
+    auto_furigana = bool(project.get("config", {}).get("auto_furigana", True))
+
+    asr_words: list[dict] = []
+    for seg in segments:
+        words = [w for w in seg.get("words") or [] if w.get("start") is not None and w.get("end") is not None]
+        if words:
+            asr_words.extend(words)
+        elif seg.get("start") is not None and seg.get("end") is not None:
+            asr_words.append({"word": seg["text"], "start": seg["start"], "end": seg["end"]})
+
+    backend = transcript.get("backend")
+    if official:
+        texts = [piece for line in official for piece in la.split_for_display(line, language)]
+        aligned = la.align_official_lines(audio, texts, asr_words, language, aligner, regions, auto_furigana)
+    elif backend in {"gufo", "qwen_asr"} and all(s.get("words") for s in segments):
+        aligned = la.lines_from_segments(segments, language, aligner, regions, duration, auto_furigana)
+    elif segments:
+        # Whisper-style segments: their own times are the anchors, the aligner adds the precision.
+        texts, anchors = [], []
+        for seg in segments:
+            pieces = la.split_for_display(str(seg["text"]), language)
+            texts.extend(pieces)
+            anchors.extend({"word": p, "start": seg.get("start"), "end": seg.get("end")} for p in pieces)
+        usable = [a for a in anchors if a["start"] is not None and a["end"] is not None]
+        aligned = la.align_official_lines(audio, texts, usable, language, aligner, regions, auto_furigana)
+    else:
+        aligned = []
+
+    lines = []
+    for idx, line in enumerate(sorted(aligned, key=lambda l: l.start)):
+        lines.append(
+            {
+                "id": f"line_{idx + 1}",
+                "text": line.text,
+                "display_start": round(max(0.0, line.start - lead_time), 3),
+                "sing_start": line.start,
+                "end": line.end,
+                "source": "model",
+                "locked": False,
+                "confidence": round(line.confidence, 3),
+                "words": [
+                    {
+                        "id": f"line_{idx + 1}_word_{w_i + 1}",
+                        "text": w["text"],
+                        "ruby": w["ruby"],
+                        "start": w["start"],
+                        "end": w["end"],
+                        "source": "model",
+                        "locked": False,
+                    }
+                    for w_i, w in enumerate(line.words)
+                ],
+            }
+        )
+    return lines
+
+
 def run_align_lyrics(
     project_id: str,
     store: ProjectStore,
     progress_cb=None,
 ) -> None:
+    project = store.get_project(project_id)
+    project_dir = Path(project["artifacts"]["project_dir"])
+    transcript = read_json(Path(project["artifacts"]["raw_transcript"]))
+    vocals = Path(project["artifacts"]["vocals"])
+    lead_time = float(project["config"].get("next_line_lead_time", 0.9))
+    lead_time = min(max(0.0, lead_time), 0.9)
+    countdown = float(project["config"].get("countdown_offset", 2.0))
+
+    if progress_cb:
+        progress_cb(project_id, "align_lyrics", 10, "Aligning lyrics to the vocal stem...")
+
+    lines: list[dict] = []
+    try:
+        lines = _aligned_lines(project, project_dir, transcript, vocals, lead_time)
+    except Exception as exc:
+        logger.warning("Forced alignment unavailable (%s); using the legacy aligner", exc, exc_info=True)
+    if not lines:
+        lines = _run_align_legacy(project_id, store, progress_cb)
+
+    if progress_cb:
+        progress_cb(project_id, "align_lyrics", 95, "Writing alignment...")
+
+    payload = {
+        "version": 1,
+        "countdown_offset": countdown,
+        "next_line_lead_time": lead_time,
+        "lines": lines,
+    }
+
+    aligned = project_dir / "transcript" / "aligned_lyrics.json"
+    edited = project_dir / "transcript" / "edited_lyrics.json"
+    write_json(aligned, payload)
+
+    project = store.get_project(project_id)
+    force_refresh = bool(project.get("config", {}).get("force_refresh_edited_lyrics", False))
+    should_overwrite = force_refresh or not edited.exists()
+
+    if edited.exists() and not should_overwrite:
+        try:
+            existing = read_json(edited)
+            if _has_user_edits(existing):
+                # Merge: preserve locked lines, re-align unlocked ones
+                payload = _merge_timings(payload["lines"], existing, project)
+            should_overwrite = True
+        except Exception:
+            should_overwrite = True
+
+    if should_overwrite:
+        write_json(edited, payload)
+
+    project["artifacts"]["aligned_lyrics_json"] = str(aligned)
+    project["artifacts"]["edited_lyrics_json"] = str(edited)
+    project.setdefault("config", {})["force_refresh_edited_lyrics"] = False
+    store.update_project(project_id, project)
+
+    if progress_cb:
+        progress_cb(project_id, "align_lyrics", 100, "Alignment complete")
+
+
+def _run_align_legacy(
+    project_id: str,
+    store: ProjectStore,
+    progress_cb=None,
+) -> list[dict]:
     project = store.get_project(project_id)
     project_dir = Path(project["artifacts"]["project_dir"])
     transcript = read_json(Path(project["artifacts"]["raw_transcript"]))
@@ -654,44 +794,5 @@ def run_align_lyrics(
         if progress_cb:
             progress_cb(project_id, "align_lyrics", line_progress, f"Line {idx+1}/{total_lines}")
 
-    if progress_cb:
-        progress_cb(project_id, "align_lyrics", 95, "Writing alignment...")
-
-    # Final sort to ensure temporal order
     lines.sort(key=lambda l: l["sing_start"])
-
-    payload = {
-        "version": 1,
-        "countdown_offset": countdown,
-        "next_line_lead_time": lead_time,
-        "lines": lines,
-    }
-
-    aligned = project_dir / "transcript" / "aligned_lyrics.json"
-    edited = project_dir / "transcript" / "edited_lyrics.json"
-    write_json(aligned, payload)
-
-    force_refresh = bool(project.get("config", {}).get("force_refresh_edited_lyrics", False))
-    should_overwrite = force_refresh or not edited.exists()
-
-    if edited.exists() and not should_overwrite:
-        try:
-            existing = read_json(edited)
-            has_edits = _has_user_edits(existing)
-            if has_edits:
-                # Merge: preserve locked lines, re-align unlocked ones
-                payload = _merge_timings(payload["lines"], existing, project)
-                should_overwrite = False
-        except Exception:
-            should_overwrite = True
-
-    if should_overwrite:
-        write_json(edited, payload)
-
-    project["artifacts"]["aligned_lyrics_json"] = str(aligned)
-    project["artifacts"]["edited_lyrics_json"] = str(edited)
-    project.setdefault("config", {})["force_refresh_edited_lyrics"] = False
-    store.update_project(project_id, project)
-
-    if progress_cb:
-        progress_cb(project_id, "align_lyrics", 100, "Alignment complete")
+    return lines
