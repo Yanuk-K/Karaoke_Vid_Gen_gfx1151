@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -485,6 +486,7 @@ def _aligned_lines(project: dict, project_dir: Path, transcript: dict, vocals: P
     from app.core.config import QWEN_ASR_FORCED_ALIGNER_PATH
     from services.engine.alignment.forced_aligner import ForcedAligner
     from services.engine.alignment import lyric_aligner as la
+    from services.engine.alignment.phrase_aligner import build_phrases, reflow_and_expand
     from services.engine.alignment.vocal_activity import ASR_SAMPLE_RATE, detect_regions, load_mono_16k
 
     aligner = ForcedAligner(QWEN_ASR_FORCED_ALIGNER_PATH or None)
@@ -513,6 +515,27 @@ def _aligned_lines(project: dict, project_dir: Path, transcript: dict, vocals: P
     if official:
         texts = [piece for line in official for piece in la.split_for_display(line, language)]
         aligned = la.align_official_lines(audio, texts, asr_words, language, aligner, regions, auto_furigana)
+        phrases = (
+            build_phrases(transcript, regions, language)
+            if transcript.get("chunks") and not os.getenv("KARAOKE_DISABLE_PHRASE_REFLOW")
+            else []
+        )
+        if phrases:
+            aligned, info = reflow_and_expand(
+                audio, texts, aligned, phrases, aligner, language, auto_furigana
+            )
+            if info.get("assignment") == "llm":
+                logger.info(
+                    "Phrase assignment: LLM mapped %d phrases, %d repeated lines added",
+                    info.get("reflowed", 0), info.get("expanded", 0),
+                )
+            else:
+                logger.info(
+                    "Phrase re-flow: %d blocks onto %d phrases, %d repeats expanded (+%d lines)%s",
+                    info.get("blocks", 0), info.get("phrases", 0), info.get("expanded", 0),
+                    info.get("expanded_lines", 0),
+                    f" ({info['skipped']})" if info.get("skipped") else "",
+                )
     elif backend in {"gufo", "qwen_asr"} and all(s.get("words") for s in segments):
         aligned = la.lines_from_segments(segments, language, aligner, regions, duration, auto_furigana)
     elif segments:

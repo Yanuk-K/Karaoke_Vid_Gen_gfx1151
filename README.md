@@ -19,7 +19,7 @@ The application separates vocals, transcribes and aligns lyrics, extracts the vo
 - Complete browser workflow for uploading audio, monitoring six processing stages, editing timing, previewing the result, and downloading MP4, MIDI, and timing JSON artifacts.
 - BS-RoFormer vocal/instrumental separation through UVR model weights, run by a rewritten half-precision inference path (about 7x real time on a Radeon 8060S). A karaoke-specialised Mel-Band RoFormer can be selected instead, or combined with it.
 - Three transcription paths: local Qwen3-ASR (default; served by [gufo](#qwen3-asr-through-gufo) when it is installed, in-process otherwise) with English, Japanese, Korean, Mandarin, and Cantonese support, OpenAI Whisper, and local Whisper.cpp with optional Silero VAD.
-- Lyric timing by Qwen3-ForcedAligner. Supplied lyrics are matched to the transcript with a global sequence alignment, then force-aligned in short windows at three window sizes whose results are voted on. An optional LLM step can match lines the recogniser misheard.
+- Lyric timing by Qwen3-ForcedAligner. Supplied lyrics are matched to the transcript with a global sequence alignment, then force-aligned in short windows at three window sizes whose results are voted on. The resulting line blocks are then re-flowed onto every sung phrase, so a chorus the sheet omits is detected and repeated rather than skipped; when an LLM is configured it proposes the whole phrase-to-line map, including the repeated blocks, and text similarity is the fallback.
 - Editable line- and word-level alignment. The UI includes tap-to-time, global and per-item nudging, line locks, overlap warnings, lyrics replacement and realignment, and separate `display_start` / `sing_start` controls.
 - TorchCrepe F0 extraction, MIDI export, synthesized melody guidance, an optional pitch-bar guide, and editable melody exclusion zones.
 - Resumable filesystem-backed projects. Completed stages are cached, and a rerun can start from any selected stage without a database, queue, or cloud runtime.
@@ -74,6 +74,23 @@ Line start times against two projects whose timing had been corrected by hand in
 
 "Lines matched" counts the hand-timed lines that the output contains with the same text. Most of the Japanese lines still off by more than a second are a shouted group chorus that the recogniser transcribes as different words, so nothing anchors them; that is the case the LLM matching step below is for. Expect to nudge a few lines in the editor on songs like that.
 
+### Supplied lyrics with missing repeats
+
+A lyric sheet often lists a chorus once even when the song sings it several times, or omits a repeat in the middle. Two steps handle that:
+
+- **Phrase re-flow.** The aligner's contiguous line blocks are re-flowed in order onto the sung phrases, so a phrase the anchor step skipped cannot shift the rest of the sheet.
+- **LLM phrase map (when configured).** The model gets one entry per sung phrase and returns the official line numbers sung there, repeating an earlier block when a chorus comes back. The answer is repaired and validated (every supplied line once, in order; indices in range; no phrase over-stuffed). It is used when it restores repeats, or when it agrees with the deterministic placement on a complete sheet; otherwise the deterministic result stands. Without an LLM, text similarity picks the repeated block.
+
+Against the hand-timed Korean project:
+
+| Supplied sheet | Before | After |
+| --- | --- | --- |
+| 51 lines (complete) | 51/51, median 0.36 s, P90 0.76 s | 51/51, median 0.31 s, P90 0.57 s, max 0.81 s |
+| 45 lines (final chorus omitted) | 45/51, drift up to 21 s | 51/51, median 0.31 s, P90 0.57 s, max 0.81 s |
+| 35 lines (middle and final chorus omitted) | — | 51/51, median 0.31 s, P90 0.57 s, max 0.81 s |
+
+`scripts/bench_alignment.py PROJECT_DIR` reproduces these against `transcript/edited_lyrics.json`. On the 70-line Japanese project the LLM map agreed with the deterministic placement for only 84 % of lines, so it was ignored and the existing placement was kept; the guard is what keeps a mistaken map from moving good lines.
+
 ## Run locally
 
 ### Requirements
@@ -117,7 +134,7 @@ When a `gufo` binary is found (`GUFO_BIN`, `PATH`, or `~/ai/gufo/result/bin/gufo
 
 #### Optional: LLM lyric matching
 
-Set `LYRICS_LLM_MODEL` to let a language model decide which transcript phrase each still-unmatched lyric line was sung in. Any OpenAI-compatible chat endpoint works:
+Set `LYRICS_LLM_MODEL` (or rely on an existing `OPENAI_MODEL`) to let a language model help with the cases text matching cannot decide. Any OpenAI-compatible chat endpoint works; a configured model that the key cannot access is replaced by the first model the endpoint lists.
 
 ```dotenv
 LYRICS_LLM_MODEL=your-model-id
@@ -125,7 +142,14 @@ LYRICS_LLM_BASE_URL=https://your-endpoint/v1
 LYRICS_LLM_API_KEY=...
 ```
 
-The lyric lines and the transcript text are sent to that endpoint. Its answer is used only as a rough time hint for lines nothing else anchored, and only where it agrees with the lines around it; a failed or malformed reply is ignored. This step has been tested against a stub endpoint only, not yet against a real model.
+The lyric lines and the transcript text are sent to that endpoint. It anchors lines the recogniser misheard, and it proposes the full phrase-to-line map that restores a chorus the sheet omitted. Every answer is repaired and validated before use, and it is only preferred over the deterministic placement when it adds repeats or agrees with that placement; a failed, malformed or implausible reply falls back to text similarity, so alignment still works with no LLM configured. Use a capable model: Qwen4-35B-A3B mapped all 25 benchmark phrases exactly, while a small cloud model collapsed the repeated chorus. A local Qwen4 served by gufo-native:
+
+```dotenv
+# cd ~/ai/qwen4-unc/release && PORT=8080 THINK=off ./serve-native.sh
+LYRICS_LLM_MODEL=Qwen4-35B-A3B-Uncensored
+LYRICS_LLM_BASE_URL=http://127.0.0.1:8080/v1
+LYRICS_LLM_API_KEY=local
+```
 
 For AMD ROCm 7.2.1, `scripts/install_rocm721_torch.sh` installs the pinned PyTorch wheel set used by this project.
 
