@@ -174,6 +174,7 @@ def choose_repeat_source(
     phrase: Phrase,
     block_texts: list[tuple[str, list[int]]],
     language: str,
+    use_llm: bool = True,
 ) -> tuple[list[int], float] | None:
     """Earlier block that a leftover phrase repeats, or None.
 
@@ -194,7 +195,7 @@ def choose_repeat_source(
     try:
         from services.engine.alignment.llm_matcher import choose_repeat_block, llm_settings
 
-        settings = llm_settings()
+        settings = llm_settings() if use_llm else None
         if settings and len(top) > 1:
             pick = choose_repeat_block(phrase.text, [block_texts[i][0] for _, i in top], settings)
             if pick is not None and 0 <= pick < len(top):
@@ -306,6 +307,44 @@ def _validate_mapping(
     return clean
 
 
+def _fit_mapping(
+    mapping,
+    lines: list[str],
+    phrases: list[Phrase],
+    language: str,
+) -> tuple[list[list[int]] | None, bool]:
+    """Reconcile a mapping whose entry count differs from the phrase count.
+
+    Some models return one entry per *sung* phrase and drop the short ad-lib
+    chunks. If the answer already covers every supplied line, pad the tail with
+    empty entries and let the caller restore any trailing repeats by text
+    similarity. Returns ``(mapping, padded)``.
+    """
+    if not isinstance(mapping, list):
+        return None, False
+    if len(mapping) == len(phrases):
+        return mapping, False
+
+    if len(mapping) > len(phrases):
+        extra = len(mapping) - len(phrases)
+        if all(not entry for entry in mapping[-extra:]):
+            return mapping[:-extra], False
+        return None, False
+
+    count = len(lines)
+    seen = {
+        int(value)
+        for entry in mapping
+        if isinstance(entry, list)
+        for value in entry
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+    missing_entries = len(phrases) - len(mapping)
+    if set(range(count)) <= seen and missing_entries <= max(2, len(phrases) // 4):
+        return list(mapping) + [[] for _ in range(missing_entries)], True
+    return None, False
+
+
 def _repair_mapping(
     mapping,
     lines: list[str],
@@ -347,34 +386,45 @@ def _llm_assignment(
     lines: list[str],
     phrases: list[Phrase],
     language: str,
-) -> list[list[int]] | None:
+) -> tuple[list[list[int]] | None, bool]:
     try:
         from services.engine.alignment.llm_matcher import llm_settings, propose_phrase_mapping
 
         settings = llm_settings()
         if not settings:
-            return None
+            return None, False
         payload = [{"start": p.start, "text": p.text} for p in phrases]
         mapping = propose_phrase_mapping(lines, payload, settings)
+        mapping, padded = _fit_mapping(mapping, lines, phrases, language)
+        if mapping is None:
+            return None, False
         mapping = _repair_mapping(mapping, lines, phrases, language)
-        return _validate_mapping(mapping, lines, phrases, language)
+        return _validate_mapping(mapping, lines, phrases, language), padded
     except Exception as exc:  # noqa: BLE001 - optional advisor
         logger.warning("LLM phrase mapping skipped (%s: %s)", type(exc).__name__, exc)
-        return None
+        return None, False
+
+
+def _base_line_fits(line, phrase: Phrase) -> bool:
+    """True when the base timing already places the line inside this phrase."""
+    return phrase.start - 0.6 <= line.start <= phrase.end + 0.2
 
 
 def _apply_mapping(
     audio_16k: np.ndarray,
     lines: list[str],
+    aligned: list,
     phrases: list[Phrase],
     mapping: list[list[int]],
     aligner: ForcedAligner,
     language: str,
     auto_furigana: bool,
+    expand_trailing: bool = False,
 ) -> tuple[list, dict] | None:
     out: list = []
     failures = 0
     assigned = 0
+    seen: set[int] = set()
     for phrase, idxs in zip(phrases, mapping):
         if not idxs:
             continue
@@ -383,9 +433,42 @@ def _apply_mapping(
             failures += 1
             continue
         for k, part in timed:
+            first_occurrence = k not in seen
+            seen.add(k)
+            # Keep the base timing when it already sits in the phrase the LLM
+            # assigned: it is usually better than re-aligning a whole block.
+            if first_occurrence and aligned is not None and k < len(aligned) and _base_line_fits(aligned[k], phrase):
+                out.append(aligned[k])
+                assigned += 1
+                continue
             if part:
                 out.append(la.build_line(lines[k], part, language, aligner, auto_furigana, confidence=0.8))
                 assigned += 1
+
+    # A truncated map (the model omitted trailing ad-lib chunks) leaves the
+    # repeats after the last assigned phrase empty. Restore those by text
+    # similarity only; the closed-question LLM picker is not reliable enough
+    # to use when the full map was not returned.
+    if expand_trailing and assigned >= len(lines):
+        blocks = [("".join(lines[k] for k in idxs), idxs) for idxs in mapping if idxs]
+        last = max((j for j, idxs in enumerate(mapping) if idxs), default=-1)
+        for j in range(last + 1, len(phrases)):
+            phrase = phrases[j]
+            if phrase.duration < MIN_PHRASE_SECONDS or len(norm_text(phrase.text, language)) < MIN_PHRASE_CHARS:
+                continue
+            choice = choose_repeat_source(phrase, blocks, language, use_llm=False)
+            if choice is None:
+                continue
+            idxs, confidence = choice
+            timed = _align_block(audio_16k, phrase, idxs, lines, aligner, language)
+            if timed is None:
+                continue
+            for k, part in timed:
+                if part:
+                    out.append(
+                        la.build_line(lines[k], part, language, aligner, auto_furigana, confidence=confidence)
+                    )
+                    assigned += 1
 
     # A failed window loses the lines it held; fall back rather than emit a
     # partial lyric sheet.
@@ -398,6 +481,51 @@ def _apply_mapping(
         "expanded": assigned - len(lines),
         "expanded_lines": assigned - len(lines),
     }
+
+
+def _base_with_expansion(
+    audio_16k: np.ndarray,
+    lines: list[str],
+    aligned: list,
+    phrases: list[Phrase],
+    aligner: ForcedAligner,
+    language: str,
+    auto_furigana: bool,
+    report: dict,
+) -> tuple[list, dict]:
+    """Keep the base line timing and fill only empty sung phrases.
+
+    The base alignment is usually accurate for the lines it placed; the failure
+    mode is a phrase with no line at all (a chorus the sheet omits, or an
+    occurrence the anchor step skipped). Adding text-matched blocks to those
+    empty phrases cannot move the good lines, unlike re-flowing every block.
+    """
+    assign = _assign_lines(aligned, phrases)
+    blocks = [("".join(lines[k] for k in idxs), idxs) for idxs in assign if idxs]
+    occupied = {j for j, idxs in enumerate(assign) if idxs}
+    out = list(aligned)
+    added = 0
+    for j, phrase in enumerate(phrases):
+        if j in occupied:
+            continue
+        if phrase.duration < MIN_PHRASE_SECONDS or len(norm_text(phrase.text, language)) < MIN_PHRASE_CHARS:
+            continue
+        choice = choose_repeat_source(phrase, blocks, language, use_llm=False)
+        if choice is None:
+            continue
+        idxs, confidence = choice
+        if confidence < 0.5:
+            continue
+        timed = _align_block(audio_16k, phrase, idxs, lines, aligner, language)
+        if timed is None:
+            continue
+        for k, part in timed:
+            if part:
+                out.append(la.build_line(lines[k], part, language, aligner, auto_furigana, confidence=confidence))
+                added += 1
+    out.sort(key=lambda line: line.start)
+    report.update({"assignment": "base+repeat", "expanded": added, "expanded_lines": added})
+    return out, report
 
 
 def reflow_and_expand(
@@ -447,10 +575,20 @@ def reflow_and_expand(
 
     # When a capable LLM is configured it proposes the full phrase->lines map.
     # It is the only step that can see a repeated chorus as a repeat of an
-    # earlier block. Trust it when it restores repeats (the sheet is missing
-    # parts); on a complete sheet require it to agree with the deterministic
-    # placement before replacing it.
-    mapping = _llm_assignment(lines, phrases, language)
+    # earlier block. Trust it when it restores repeats or the map was padded
+    # from a truncated answer; on a complete sheet require it to agree with the
+    # deterministic placement. If it is configured but yields no usable map,
+    # keep the base alignment rather than letting the heuristic over-expand.
+    try:
+        from services.engine.alignment.llm_matcher import llm_settings
+
+        llm_configured = llm_settings() is not None
+    except Exception:  # noqa: BLE001
+        llm_configured = False
+
+    mapping, padded = _llm_assignment(lines, phrases, language)
+    if mapping is None and llm_configured:
+        logger.info("No usable LLM phrase map; keeping the base alignment and filling empty phrases")
     if mapping is not None:
         total = sum(len(idxs) for idxs in mapping)
         has_extras = total > len(lines)
@@ -465,8 +603,12 @@ def reflow_and_expand(
                 agree = sum(1 for k in compared if llm_first[k] == deterministic_phrase[k]) / len(compared)
         report["llm_repeats"] = total - len(lines)
         report["agreement"] = round(agree, 3)
-        if has_extras or agree >= 0.90:
-            applied = _apply_mapping(audio_16k, lines, phrases, mapping, aligner, language, auto_furigana)
+        report["padded"] = padded
+        if has_extras or padded or agree >= 0.90:
+            applied = _apply_mapping(
+                audio_16k, lines, aligned, phrases, mapping, aligner, language, auto_furigana,
+                expand_trailing=padded,
+            )
             if applied is not None:
                 out, llm_report = applied
                 report.update(llm_report)
@@ -475,7 +617,10 @@ def reflow_and_expand(
                     llm_report["reflowed"], llm_report["expanded"], agree * 100,
                 )
                 return out, report
-            logger.info("LLM phrase map rejected by alignment; using deterministic re-flow")
+            if llm_configured:
+                logger.info("LLM phrase map failed alignment; keeping the base alignment and filling empty phrases")
+            else:
+                logger.info("LLM phrase map failed alignment; using base alignment plus repeat fill")
         else:
             logger.info(
                 "LLM phrase map ignored (complete sheet, %.0f%% agreement with deterministic placement)",
@@ -484,62 +629,4 @@ def reflow_and_expand(
 
     report["blocks"] = len(blocks)
     report["phrases"] = len(targets)
-    if not blocks:
-        return aligned, report
-
-    flat = [i for block in blocks for i in block]
-    contiguous = all(block == list(range(block[0], block[0] + len(block))) for block in blocks)
-    if flat != sorted(flat) or flat != list(range(len(lines))) or not contiguous:
-        report["skipped"] = "base blocks are not a clean partition"
-        logger.info("Phrase re-flow skipped: base line blocks are not a clean partition")
-        return aligned, report
-    if len(blocks) > len(targets):
-        report["skipped"] = "more blocks than sung phrases"
-        logger.info(
-            "Phrase re-flow skipped: %d line blocks but only %d sung phrases",
-            len(blocks), len(targets),
-        )
-        return aligned, report
-
-    block_texts = [("".join(lines[k] for k in idxs), idxs) for idxs in blocks]
-    out: list = []
-
-    for idxs, phrase_idx in zip(blocks, targets):
-        timed = _align_block(audio_16k, phrases[phrase_idx], idxs, lines, aligner, language)
-        if timed is None:
-            out.extend(aligned[k] for k in idxs)
-            continue
-        for k, part in timed:
-            if part:
-                out.append(
-                    la.build_line(
-                        lines[k], part, language, aligner, auto_furigana,
-                        confidence=getattr(aligned[k], "confidence", 1.0),
-                    )
-                )
-            else:
-                out.append(aligned[k])
-        report["reflowed"] += 1
-
-    for phrase_idx in targets[len(blocks) :]:
-        phrase = phrases[phrase_idx]
-        choice = choose_repeat_source(phrase, block_texts, language)
-        if choice is None:
-            continue
-        idxs, confidence = choice
-        timed = _align_block(audio_16k, phrase, idxs, lines, aligner, language)
-        if timed is None:
-            continue
-        for k, part in timed:
-            if part:
-                out.append(
-                    la.build_line(
-                        lines[k], part, language, aligner, auto_furigana,
-                        confidence=confidence,
-                    )
-                )
-        report["expanded"] += 1
-        report["expanded_lines"] += len(idxs)
-
-    out.sort(key=lambda line: line.start)
-    return out, report
+    return _base_with_expansion(audio_16k, lines, aligned, phrases, aligner, language, auto_furigana, report)

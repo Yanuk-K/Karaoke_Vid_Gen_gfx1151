@@ -529,6 +529,11 @@ def _aligned_lines(project: dict, project_dir: Path, transcript: dict, vocals: P
                     "Phrase assignment: LLM mapped %d phrases, %d repeated lines added",
                     info.get("reflowed", 0), info.get("expanded", 0),
                 )
+            elif info.get("assignment") == "base+repeat":
+                logger.info(
+                    "Phrase fill: kept base timing, added %d repeated lines to empty phrases",
+                    info.get("expanded", 0),
+                )
             else:
                 logger.info(
                     "Phrase re-flow: %d blocks onto %d phrases, %d repeats expanded (+%d lines)%s",

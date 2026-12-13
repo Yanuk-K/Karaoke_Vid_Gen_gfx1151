@@ -55,15 +55,20 @@ class PhraseTests(unittest.TestCase):
         self.assertIs(out, aligned)
         self.assertEqual(report["blocks"], 0)
 
-    def test_reflow_requires_a_clean_partition(self):
-        # A block that skips a line must not be re-flowed.
-        lines = ["a", "b", "c"]
-        aligned = [Line(0.0, 1.0), Line(1.0, 2.0), Line(2.0, 3.0)]
-        phrases = [pa.Phrase(0.0, 4.0, "a b c")]
-        with mock.patch.object(pa, "_assign_lines", return_value=[[0, 2]]):
-            out, report = pa.reflow_and_expand(None, lines, aligned, phrases, None, "en")
-        self.assertIs(out, aligned)
-        self.assertIn("skipped", report)
+    def test_fit_mapping_pads_truncated_map_that_covers_all_lines(self):
+        lines = ["a", "b", "c", "d"]
+        phrases = [pa.Phrase(i * 5, i * 5 + 4, "") for i in range(4)]
+        fit, padded = pa._fit_mapping([[0, 1], [2, 3]], lines, phrases, "en")
+        self.assertTrue(padded)
+        self.assertEqual(len(fit), 4)
+        self.assertEqual(fit[2:], [[], []])
+
+    def test_fit_mapping_rejects_incomplete_map(self):
+        lines = ["a", "b", "c", "d"]
+        phrases = [pa.Phrase(i * 5, i * 5 + 4, "") for i in range(4)]
+        fit, padded = pa._fit_mapping([[0, 1]], lines, phrases, "en")
+        self.assertIsNone(fit)
+        self.assertFalse(padded)
 
 
 class MappingTests(unittest.TestCase):
