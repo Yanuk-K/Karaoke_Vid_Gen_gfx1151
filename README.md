@@ -146,7 +146,7 @@ The lyric lines and the transcript text are sent to that endpoint. It anchors li
 
 ```dotenv
 # cd ~/ai/qwen4-unc/release && PORT=8080 THINK=off ./serve-native.sh
-LYRICS_LLM_MODEL=Qwen4-35B-A3B-Uncensored
+LYRICS_LLM_MODEL=Qwen4-35B-A3B
 LYRICS_LLM_BASE_URL=http://127.0.0.1:8080/v1
 LYRICS_LLM_API_KEY=local
 ```
